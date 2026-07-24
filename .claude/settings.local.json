@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cmake --version)",
+      "Bash(nvcc --version)",
+      "Bash(where cl *)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(powershell -NoProfile -Command \"Get-Process vcpkg -ErrorAction SilentlyContinue | Select-Object Id,ProcessName\")",
+      "Bash(grep -n \"hasDeviceDual\" /dev/null 2>/dev/null; echo done)",
+      "Read(//dev/**)",
+      "Bash(rm -f \"b:/openvdbPOP/build_configure.log\" \"b:/openvdbPOP/build_output.log\")",
+      "Bash(\"./make_test_vdb.exe\" \"test.vdb\" 0.1 2.0)",
+      "Bash(\"./vdb_load_test.exe\" \"test.vdb\")",
+      "Bash(where dumpbin *)",
+      "Read(//c/Program Files \\\\\\(x86\\\\\\)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/**)"
+    ]
+  }
+}

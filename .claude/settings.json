@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rm -f \"/c/Users/Jordan/Documents/Derivative/Plugins/CudaPOP/CudaPOP.dll\" 2>/dev/null; ls \"/c/Users/Jordan/Documents/Derivative/Plugins/\" | grep -i cuda)",
+      "Read(//c/vcpkg/**)",
+      "Bash(nohup ./vcpkg.exe install \"openvdb[nanovdb]:x64-windows\")",
+      "Bash(echo \"Started with PID $!\")",
+      "Bash(powershell -NoProfile -Command 'Get-Process vcpkg -ErrorAction SilentlyContinue | Select-Object Id,ProcessName; Get-Process | Where-Object {$_.ProcessName -match '\\\\''cl|link|cmake|ninja|msbuild'\\\\''} | Select-Object Id,ProcessName')",
+      "Bash(find /c/vcpkg/buildtrees/openvdb -maxdepth 2 2>/dev/null)",
+      "Read(//c/vcpkg/buildtrees/openvdb/**)",
+      "Bash(ls /c/vcpkg/downloads/ 2>/dev/null | grep -i openvdb *)",
+      "Read(//c/vcpkg/downloads//**)",
+      "Read(//c/vcpkg/ports/openvdb/**)",
+      "Bash(gh --version)",
+      "WebFetch(domain:raw.githubusercontent.com)"
+    ],
+    "additionalDirectories": [
+      "C:\\Users\\Jordan\\Documents\\Derivative\\Plugins\\CudaPOP"
+    ]
+  }
+}
