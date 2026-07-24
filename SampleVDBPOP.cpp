@@ -378,6 +378,8 @@ SampleVDBPOP::clearGrids()
 	myGrids.clear();
 	myPositionGridIndex = -1;
 	myNumPoints = 0;
+	myGridDimX = myGridDimY = myGridDimZ = 0;
+	myVoxelSize = float3{};
 }
 
 void
@@ -626,6 +628,14 @@ SampleVDBPOP::loadVDB(const std::string& path, const std::string& positionGridNa
 			myAxisX = make_float3((float)ex.x(), (float)ex.y(), (float)ex.z());
 			myAxisY = make_float3((float)ey.x(), (float)ey.y(), (float)ey.z());
 			myAxisZ = make_float3((float)ez.x(), (float)ez.y(), (float)ez.z());
+
+			openvdb::Coord dim = grid->evalActiveVoxelDim();
+			myGridDimX = dim.x();
+			myGridDimY = dim.y();
+			myGridDimZ = dim.z();
+
+			openvdb::Vec3d vs = grid->voxelSize();
+			myVoxelSize = make_float3((float)vs.x(), (float)vs.y(), (float)vs.z());
 		}
 
 		myGrids.push_back(std::move(channel));
@@ -897,7 +907,7 @@ SampleVDBPOP::execute(POP_Output* output, const OP_Inputs* inputs, void* reserve
 int32_t
 SampleVDBPOP::getNumInfoCHOPChans(void* reserved)
 {
-	return 3;
+	return 13;
 }
 
 void
@@ -916,6 +926,50 @@ SampleVDBPOP::getInfoCHOPChan(int32_t index, OP_InfoCHOPChan* chan, void* reserv
 		case 2:
 			chan->name->setString("loadTimeMs");
 			chan->value = (float)myLastLoadTimeMs;
+			break;
+		// Active voxel resolution of the position grid, i.e. its dimensions
+		// in voxels along each axis.
+		case 3:
+			chan->name->setString("gridDimX");
+			chan->value = (float)myGridDimX;
+			break;
+		case 4:
+			chan->name->setString("gridDimY");
+			chan->value = (float)myGridDimY;
+			break;
+		case 5:
+			chan->name->setString("gridDimZ");
+			chan->value = (float)myGridDimZ;
+			break;
+		// World-space size of one voxel along each axis.
+		case 6:
+			chan->name->setString("voxelSizeX");
+			chan->value = myVoxelSize.x;
+			break;
+		case 7:
+			chan->name->setString("voxelSizeY");
+			chan->value = myVoxelSize.y;
+			break;
+		case 8:
+			chan->name->setString("voxelSizeZ");
+			chan->value = myVoxelSize.z;
+			break;
+		// World-space size of the active voxel bounding box (gridDim * voxelSize).
+		case 9:
+			chan->name->setString("worldSizeX");
+			chan->value = (float)myGridDimX * myVoxelSize.x;
+			break;
+		case 10:
+			chan->name->setString("worldSizeY");
+			chan->value = (float)myGridDimY * myVoxelSize.y;
+			break;
+		case 11:
+			chan->name->setString("worldSizeZ");
+			chan->value = (float)myGridDimZ * myVoxelSize.z;
+			break;
+		case 12:
+			chan->name->setString("numOutputAttributes");
+			chan->value = (float)myLastOutputAttributes.size();
 			break;
 	}
 }

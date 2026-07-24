@@ -133,6 +133,12 @@ private:
 	float3				myAxisY{};
 	float3				myAxisZ{};
 
+	// Position grid metadata, for the Info CHOP only (getInfoCHOPChan).
+	int32_t				myGridDimX = 0;
+	int32_t				myGridDimY = 0;
+	int32_t				myGridDimZ = 0;
+	float3				myVoxelSize{};
+
 	nanovdb::Coord*		myDeviceCoords = nullptr;
 	size_t				myDeviceCoordsCapacity = 0;
 	uint32_t			myNumPoints = 0;
