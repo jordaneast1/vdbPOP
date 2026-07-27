@@ -12,7 +12,11 @@
       "Bash(\"./make_test_vdb.exe\" \"test.vdb\" 0.1 2.0)",
       "Bash(\"./vdb_load_test.exe\" \"test.vdb\")",
       "Bash(where dumpbin *)",
-      "Read(//c/Program Files \\\\\\(x86\\\\\\)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/**)"
+      "Read(//c/Program Files \\\\\\(x86\\\\\\)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/**)",
+      "PowerShell(& \"C:\\\\Program Files\\\\CMake\\\\bin\\\\cmake.exe\" --build build --target SampleVDBPOP --config Release 2>&1)",
+      "Read(//c/vcpkg/installed/x64-windows/include/nanovdb/**)",
+      "Read(//c/vcpkg/installed/x64-windows/include/nanovdb/tools/**)",
+      "Read(//c/vcpkg/installed/x64-windows/include/openvdb/**)"
     ]
   }
 }

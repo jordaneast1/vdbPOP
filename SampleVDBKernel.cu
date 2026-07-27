@@ -41,11 +41,29 @@ void*
 createDeviceGridHandle(const void* hostData, uint64_t size, int device, cudaStream_t stream)
 {
 	using BufferT = nanovdb::cuda::DeviceBuffer;
-	BufferT buffer = BufferT::create(size, nullptr, cudaCpuDeviceId, stream);
-	std::memcpy(buffer.data(), hostData, size);
+
+	// Passing a real device index here (not cudaCpuDeviceId) makes create()
+	// allocate ONLY device memory - no pinned host mirror at all. The old
+	// code passed cudaCpuDeviceId (host-only alloc), memcpy'd into that,
+	// then called deviceUpload() to ALSO allocate a device buffer and copy
+	// host->device - leaving both allocations alive for as long as the
+	// handle exists, i.e. for as long as the frame stays in the cache. That
+	// meant every cached frame cost a full pinned-RAM copy it never used
+	// again after this one upload, on top of its VRAM copy - explaining
+	// host RAM usage tracking VRAM usage almost exactly.
+	//
+	// With no host buffer, we copy hostData straight to the device pointer
+	// ourselves instead of deviceUpload() (which requires a populated host
+	// buffer we're deliberately not allocating). GridHandle's constructor
+	// handles a null host pointer correctly: it falls back to a tiny
+	// device->host copy of just the grid header to read its metadata,
+	// rather than reading through data() directly - a documented, safe path,
+	// not a workaround.
+	BufferT buffer = BufferT::create(size, nullptr, device, stream);
+	cudaMemcpyAsync(buffer.deviceData(device), hostData, size, cudaMemcpyHostToDevice, stream);
+	cudaStreamSynchronize(stream);
 
 	auto* handle = new nanovdb::GridHandle<BufferT>(std::move(buffer));
-	handle->deviceUpload(device, (void*)stream, /*sync=*/true);
 	return handle;
 }
 
@@ -54,6 +72,17 @@ getDeviceGridFloat(void* opaqueHandle)
 {
 	auto* handle = static_cast<nanovdb::GridHandle<nanovdb::cuda::DeviceBuffer>*>(opaqueHandle);
 	return handle->deviceGrid<float>();
+}
+
+// createDeviceGridHandle() is build-type-agnostic (it only ever copies raw
+// bytes - the build type is baked into the byte layout itself, not the
+// GridHandle/DeviceBuffer wrapper), so an Fp8-quantized grid uploads via the
+// exact same function above. Only the typed accessor differs.
+const nanovdb::NanoGrid<nanovdb::Fp8>*
+getDeviceGridFp8(void* opaqueHandle)
+{
+	auto* handle = static_cast<nanovdb::GridHandle<nanovdb::cuda::DeviceBuffer>*>(opaqueHandle);
+	return handle->deviceGrid<nanovdb::Fp8>();
 }
 
 const nanovdb::NanoGrid<nanovdb::Vec3f>*
@@ -105,9 +134,18 @@ computeWorldPositionsKernel(const nanovdb::Coord* coords, uint32_t numPoints,
 // of a combined multi-component attribute (e.g. writing "velocity_y" into
 // the middle float of every 3-float "velocity" entry: stride=3, offset=1) -
 // this is how "Combine Vectors" merges separate scalar grids without an
-// extra copy pass.
+// extra copy pass, and also how a quantized native Vector3 grid (split into
+// 3 independent Fp8 scalar trees at load time - see convertVec3ToHostQuantized()
+// in SampleVDBPOP.cpp, NanoVDB has no quantized vector build type of its
+// own) gets reassembled into one packed float3 output.
+//
+// Templated on BuildT so the same kernel body serves both full-precision
+// (float) and Fp8-quantized grids: BuildToValueMap<Fp8>::Type is float, so
+// tree().getValue() transparently dequantizes and returns a plain float
+// either way - nothing else about sampling changes.
+template<typename BuildT>
 __global__ void
-sampleScalarGridKernel(const nanovdb::NanoGrid<float>* grid, const nanovdb::Coord* coords,
+sampleScalarGridKernelT(const nanovdb::NanoGrid<BuildT>* grid, const nanovdb::Coord* coords,
 						uint32_t numPoints, float* outValues, uint32_t stride, uint32_t componentOffset)
 {
 	unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -193,7 +231,21 @@ launchSampleScalarGrid(const nanovdb::NanoGrid<float>* grid, const nanovdb::Coor
 
 	dim3 blockSize(256, 1, 1);
 	dim3 gridSize(divUp((int)numPoints, blockSize.x), 1, 1);
-	sampleScalarGridKernel<<<gridSize, blockSize, 0, stream>>>(grid, coords, numPoints, outValues, stride, componentOffset);
+	sampleScalarGridKernelT<float><<<gridSize, blockSize, 0, stream>>>(grid, coords, numPoints, outValues, stride, componentOffset);
+	return cudaGetLastError();
+}
+
+cudaError_t
+launchSampleScalarGridFp8(const nanovdb::NanoGrid<nanovdb::Fp8>* grid, const nanovdb::Coord* coords,
+						uint32_t numPoints, float* outValues, uint32_t stride, uint32_t componentOffset,
+						cudaStream_t stream)
+{
+	if (numPoints == 0)
+		return cudaSuccess;
+
+	dim3 blockSize(256, 1, 1);
+	dim3 gridSize(divUp((int)numPoints, blockSize.x), 1, 1);
+	sampleScalarGridKernelT<nanovdb::Fp8><<<gridSize, blockSize, 0, stream>>>(grid, coords, numPoints, outValues, stride, componentOffset);
 	return cudaGetLastError();
 }
 

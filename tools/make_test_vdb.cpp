@@ -1,6 +1,7 @@
-// Standalone helper (not part of the plugin): writes a small test .vdb
-// exercising every SampleVDBPOP feature without needing Houdini or another
-// DCC on this machine:
+// Standalone helper (not part of the plugin): writes a small test .vdb (or,
+// with numFrames > 1, a numbered sequence of them) exercising every
+// SampleVDBPOP feature without needing Houdini or another DCC on this
+// machine:
 //  - density        FloatGrid   (scalar attribute, and an Alpha candidate)
 //  - velocity       Vec3fGrid   (native vector3 attribute, untouched by
 //                                Combine Vectors - tests the passthrough path)
@@ -9,24 +10,27 @@
 //  - temperature    FloatGrid   (a second scalar, so Alpha has more than one
 //                                 candidate to pick between)
 //
-// Usage: make_test_vdb [output.vdb] [voxelSize] [radius]
+// Usage: make_test_vdb [output.vdb] [voxelSize] [radius] [numFrames]
+//
+// With numFrames > 1, writes "<stem>.NNNN<ext>" (4-digit, starting at 1)
+// alongside output.vdb's directory, animating the sphere radius and the
+// synthetic vector fields' phase across frames - so SampleVDBPOP's sequence
+// detection/playback has something real, and visibly time-varying, to load.
 
 #include <openvdb/openvdb.h>
 #include <openvdb/tools/LevelSetSphere.h>
 #include <openvdb/io/File.h>
 
+#include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <string>
 
-int
-main(int argc, char** argv)
+namespace fs = std::filesystem;
+
+static void
+writeFrame(const std::string& path, float voxelSize, float radius, float phase)
 {
-	openvdb::initialize();
-
-	std::string outPath = (argc > 1) ? argv[1] : "test.vdb";
-	float voxelSize = (argc > 2) ? std::stof(argv[2]) : 0.1f;
-	float radius = (argc > 3) ? std::stof(argv[3]) : 2.0f;
-
 	openvdb::FloatGrid::Ptr density =
 		openvdb::tools::createLevelSetSphere<openvdb::FloatGrid>(radius, openvdb::Vec3f(0, 0, 0), voxelSize);
 	density->setName("density");
@@ -59,14 +63,19 @@ main(int argc, char** argv)
 	auto fyAcc = forceY->getAccessor();
 	auto fzAcc = forceZ->getAccessor();
 	auto tAcc = temperature->getAccessor();
+
+	float cosP = std::cos(phase);
+	float sinP = std::sin(phase);
+
 	for (auto iter = density->cbeginValueOn(); iter; ++iter)
 	{
 		openvdb::Coord c = iter.getCoord();
 		openvdb::Vec3d wp = density->transform().indexToWorld(c);
 
-		// Simple swirl around the Y axis - not physically meaningful, just
-		// gives every voxel a distinct, easily-sanity-checked vector value.
-		openvdb::Vec3f swirl((float)-wp.z(), 0.0f, (float)wp.x());
+		// Simple swirl around the Y axis, rotated by `phase` across frames -
+		// not physically meaningful, just gives every voxel a distinct,
+		// easily-sanity-checked, time-varying vector value.
+		openvdb::Vec3f swirl((float)(-wp.z() * cosP - wp.x() * sinP), 0.0f, (float)(wp.x() * cosP - wp.z() * sinP));
 		velAcc.setValue(c, swirl);
 
 		// A different synthetic field split across three scalar grids, to
@@ -87,12 +96,51 @@ main(int argc, char** argv)
 	grids.push_back(forceZ);
 	grids.push_back(temperature);
 
-	openvdb::io::File file(outPath);
+	openvdb::io::File file(path);
 	file.write(grids);
 	file.close();
 
-	std::cout << "Wrote " << outPath << " (" << density->activeVoxelCount() << " active voxels, "
+	std::cout << "Wrote " << path << " (" << density->activeVoxelCount() << " active voxels, "
 				<< "voxelSize=" << voxelSize << ", radius=" << radius << ")" << std::endl;
+}
+
+int
+main(int argc, char** argv)
+{
+	openvdb::initialize();
+
+	std::string outPath = (argc > 1) ? argv[1] : "test.vdb";
+	float voxelSize = (argc > 2) ? std::stof(argv[2]) : 0.1f;
+	float baseRadius = (argc > 3) ? std::stof(argv[3]) : 2.0f;
+	int numFrames = (argc > 4) ? std::stoi(argv[4]) : 1;
+
+	if (numFrames <= 1)
+	{
+		writeFrame(outPath, voxelSize, baseRadius, 0.0f);
+		std::cout << "Grids: density, velocity (native vec3), force_x/force_y/force_z (combine into 'force'), temperature" << std::endl;
+		return 0;
+	}
+
+	fs::path p(outPath);
+	fs::path dir = p.has_parent_path() ? p.parent_path() : fs::path(".");
+	std::string stem = p.stem().string();
+	std::string ext = p.extension().string();
+
+	for (int frame = 1; frame <= numFrames; frame++)
+	{
+		char frameStr[16];
+		snprintf(frameStr, sizeof(frameStr), "%04d", frame);
+
+		fs::path framePath = dir / (stem + "." + frameStr + ext);
+
+		float t = (float)(frame - 1) / (float)(numFrames > 1 ? numFrames - 1 : 1);
+		float radius = baseRadius * (0.5f + 0.5f * t);
+		float phase = t * 6.2831853f; // one full swirl rotation across the sequence
+
+		writeFrame(framePath.string(), voxelSize, radius, phase);
+	}
+
 	std::cout << "Grids: density, velocity (native vec3), force_x/force_y/force_z (combine into 'force'), temperature" << std::endl;
+	std::cout << "Wrote " << numFrames << " frames to " << dir.string() << " as " << stem << ".NNNN" << ext << std::endl;
 	return 0;
 }
