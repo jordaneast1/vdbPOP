@@ -85,6 +85,13 @@ getDeviceGridFp8(void* opaqueHandle)
 	return handle->deviceGrid<nanovdb::Fp8>();
 }
 
+const nanovdb::NanoGrid<nanovdb::Fp4>*
+getDeviceGridFp4(void* opaqueHandle)
+{
+	auto* handle = static_cast<nanovdb::GridHandle<nanovdb::cuda::DeviceBuffer>*>(opaqueHandle);
+	return handle->deviceGrid<nanovdb::Fp4>();
+}
+
 const nanovdb::NanoGrid<nanovdb::Vec3f>*
 getDeviceGridVec3f(void* opaqueHandle)
 {
@@ -246,6 +253,20 @@ launchSampleScalarGridFp8(const nanovdb::NanoGrid<nanovdb::Fp8>* grid, const nan
 	dim3 blockSize(256, 1, 1);
 	dim3 gridSize(divUp((int)numPoints, blockSize.x), 1, 1);
 	sampleScalarGridKernelT<nanovdb::Fp8><<<gridSize, blockSize, 0, stream>>>(grid, coords, numPoints, outValues, stride, componentOffset);
+	return cudaGetLastError();
+}
+
+cudaError_t
+launchSampleScalarGridFp4(const nanovdb::NanoGrid<nanovdb::Fp4>* grid, const nanovdb::Coord* coords,
+						uint32_t numPoints, float* outValues, uint32_t stride, uint32_t componentOffset,
+						cudaStream_t stream)
+{
+	if (numPoints == 0)
+		return cudaSuccess;
+
+	dim3 blockSize(256, 1, 1);
+	dim3 gridSize(divUp((int)numPoints, blockSize.x), 1, 1);
+	sampleScalarGridKernelT<nanovdb::Fp4><<<gridSize, blockSize, 0, stream>>>(grid, coords, numPoints, outValues, stride, componentOffset);
 	return cudaGetLastError();
 }
 

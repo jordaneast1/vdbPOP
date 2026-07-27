@@ -45,6 +45,21 @@ enum class VDBChannelKind
 	Vector3,
 };
 
+// "Full" = untouched fp32/Vec3f NanoVDB build types (original behavior).
+// "Fp8"/"Fp4" = NanoVDB's native quantized scalar build types (~4x/~8x
+// smaller than fp32 per voxel value, per-leaf-node adaptive quantization -
+// not a naive global min/max). A native Vector3 grid under Fp8/Fp4 splits
+// into 3 independent quantized scalar grids, since NanoVDB has no quantized
+// vector build type - see convertVec3ToHostQuantized() in SampleVDBPOP.cpp.
+// Int32/Int64/Bool/Double grids always convert as Full regardless of this
+// setting - see convertGridToHost()'s comment for why.
+enum class QuantizeMode
+{
+	Full,
+	Fp8,
+	Fp4,
+};
+
 // A snapshot of one point attribute actually written out by the last
 // execute(), after "Combine Vectors" has been applied - used only to answer
 // getInfoDATSize()/getInfoDATEntries().
@@ -100,19 +115,20 @@ struct DeviceCoordsDeleter
 };
 using DeviceCoordsPtr = std::unique_ptr<nanovdb::Coord[], DeviceCoordsDeleter>;
 
-// deviceHandles holds 1 entry normally (full precision, or a native
-// Vector3's single NanoVDB Vec3f grid), or 3 (quantized: NanoVDB has no
+// deviceHandles holds 1 entry normally (Full precision, or a native
+// Vector3's single NanoVDB Vec3f grid), or 3 (Fp8/Fp4: NanoVDB has no
 // quantized vector build type, so a Vector3 source gets split into 3
-// independent Fp8 scalar grids at load time - see
+// independent quantized scalar grids at load time - see
 // convertVec3ToHostQuantized() in SampleVDBPOP.cpp - x/y/z in that order).
-// `quantized` says which interpretation applies and which accessor/kernel
-// (getDeviceGridFloat/launchSampleScalarGrid vs getDeviceGridFp8/
-// launchSampleScalarGridFp8) to use.
+// `quantizeMode` says which interpretation applies and which accessor/
+// kernel pair (getDeviceGridFloat/launchSampleScalarGrid,
+// getDeviceGridFp8/launchSampleScalarGridFp8, or getDeviceGridFp4/
+// launchSampleScalarGridFp4) to use.
 struct VDBGridChannel
 {
 	std::string							name;
 	VDBChannelKind						kind = VDBChannelKind::Scalar;
-	bool								quantized = false;
+	QuantizeMode						quantizeMode = QuantizeMode::Full;
 	std::vector<DeviceGridHandlePtr>	deviceHandles;
 };
 
@@ -126,7 +142,7 @@ struct HostGridChannel
 {
 	std::string							name;
 	VDBChannelKind						kind = VDBChannelKind::Scalar;
-	bool								quantized = false;
+	QuantizeMode						quantizeMode = QuantizeMode::Full;
 	std::vector<std::vector<uint8_t>>	buffers;
 };
 
@@ -270,7 +286,7 @@ private:
 	// comment on myLoaderThreads for why nothing else is shared except the
 	// caches.
 	void				loaderThreadMain(std::vector<std::pair<int32_t, std::string>> sequenceFrames,
-										std::string positionGridName, std::string gridMask, bool quantize8bit);
+										std::string positionGridName, std::string gridMask, QuantizeMode quantizeMode);
 
 	const OP_NodeInfo*	myNodeInfo;
 	POP_Context*		myContext;
@@ -291,16 +307,8 @@ private:
 	// always loaded regardless of whether it matches, since topology needs
 	// it either way.
 	std::string			myLoadedGridMask;
-	// "Quantize8bit" parameter. Float-valued scalar grids convert to
-	// NanoVDB's native Fp8 build type (~4x smaller than fp32 per voxel
-	// value, per-leaf-node adaptive quantization); native Vector3 grids
-	// split into 3 independent Fp8 scalar grids (NanoVDB has no quantized
-	// vector build type - see convertVec3ToHostQuantized()). Int32/Int64/
-	// Bool grids are exempt regardless of this setting - Fp8's lossy
-	// per-leaf compression is designed for smooth fields like density or
-	// velocity, not label/flag/ID data where any precision loss corrupts
-	// the value outright.
-	bool				myLoadedQuantize8Bit = false;
+	// "Quantize" parameter - see QuantizeMode's comment.
+	QuantizeMode		myLoadedQuantizeMode = QuantizeMode::Full;
 	bool				myLoadedSequenceToggle = true;
 	bool				myForceReload = true;
 

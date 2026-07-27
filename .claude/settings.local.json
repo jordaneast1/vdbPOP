@@ -16,7 +16,9 @@
       "PowerShell(& \"C:\\\\Program Files\\\\CMake\\\\bin\\\\cmake.exe\" --build build --target SampleVDBPOP --config Release 2>&1)",
       "Read(//c/vcpkg/installed/x64-windows/include/nanovdb/**)",
       "Read(//c/vcpkg/installed/x64-windows/include/nanovdb/tools/**)",
-      "Read(//c/vcpkg/installed/x64-windows/include/openvdb/**)"
+      "Read(//c/vcpkg/installed/x64-windows/include/openvdb/**)",
+      "PowerShell(& \"C:\\\\Program Files\\\\CMake\\\\bin\\\\cmake.exe\" -B build 2>&1)",
+      "PowerShell(& \"C:\\\\Program Files\\\\CMake\\\\bin\\\\cmake.exe\" --build build --config Release -j 16 2>&1)"
     ]
   }
 }

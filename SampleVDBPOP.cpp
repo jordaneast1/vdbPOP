@@ -16,6 +16,7 @@
 
 #include <openvdb/openvdb.h>
 #include <openvdb/io/File.h>
+#include <openvdb/tools/Prune.h>
 
 // Must be defined before CreateNanoGrid.h is first included: it selects
 // NanoVDB's OpenVDB-aware conversion code path (which calls the real
@@ -47,6 +48,9 @@ extern cudaError_t launchSampleScalarGrid(const nanovdb::NanoGrid<float>* grid, 
 extern cudaError_t launchSampleScalarGridFp8(const nanovdb::NanoGrid<nanovdb::Fp8>* grid, const nanovdb::Coord* coords,
 											uint32_t numPoints, float* outValues, uint32_t stride,
 											uint32_t componentOffset, cudaStream_t stream);
+extern cudaError_t launchSampleScalarGridFp4(const nanovdb::NanoGrid<nanovdb::Fp4>* grid, const nanovdb::Coord* coords,
+											uint32_t numPoints, float* outValues, uint32_t stride,
+											uint32_t componentOffset, cudaStream_t stream);
 extern cudaError_t launchSampleVec3Grid(const nanovdb::NanoGrid<nanovdb::Vec3f>* grid, const nanovdb::Coord* coords,
 											uint32_t numPoints, float3* outValues, cudaStream_t stream);
 extern cudaError_t launchFillIdentityIndices(uint32_t* outIndices, uint32_t numPoints, cudaStream_t stream);
@@ -56,6 +60,7 @@ extern cudaError_t launchComposeColor(const float* colorSrc, uint32_t colorCompo
 extern void* createDeviceGridHandle(const void* hostData, uint64_t size, int device, cudaStream_t stream);
 extern const nanovdb::NanoGrid<float>* getDeviceGridFloat(void* opaqueHandle);
 extern const nanovdb::NanoGrid<nanovdb::Fp8>* getDeviceGridFp8(void* opaqueHandle);
+extern const nanovdb::NanoGrid<nanovdb::Fp4>* getDeviceGridFp4(void* opaqueHandle);
 extern const nanovdb::NanoGrid<nanovdb::Vec3f>* getDeviceGridVec3f(void* opaqueHandle);
 extern void destroyDeviceGridHandle(void* opaqueHandle);
 
@@ -84,15 +89,40 @@ namespace
 // HostBuffer (plain bytes, no CUDA involved) - the device upload happens
 // later, only on the main thread, in SampleVDBPOP::uploadDeviceFrame().
 
+// Collapses provably-redundant sparse structure (regions where every active
+// value is exactly identical get merged into a single tile) before NanoVDB
+// conversion - free and lossless: tol=0 (the default) means only EXACT
+// matches are merged, so no value anywhere changes, only how compactly the
+// unchanged values are stored. Simulation caches routinely have some of this
+// (e.g. narrow-band padding, or regions a solver touched but left at
+// background value), so it's applied unconditionally, not gated by a
+// parameter. Works on a private tree copy - the source grid comes from a
+// shared, possibly still delayed-loading openvdb::io::File read, and must
+// never be mutated out from under it.
+template<typename SrcGridT>
+typename SrcGridT::Ptr
+prunedCopy(const SrcGridT& srcGrid)
+{
+	typename SrcGridT::TreeType::Ptr prunedTree(new typename SrcGridT::TreeType(srcGrid.tree()));
+	openvdb::tools::prune(*prunedTree);
+
+	typename SrcGridT::Ptr result = SrcGridT::create(prunedTree);
+	result->setTransform(srcGrid.transform().copy());
+	result->setGridClass(srcGrid.getGridClass());
+	result->setName(srcGrid.getName());
+	return result;
+}
+
 template<typename SrcGridT, typename DstBuildT>
 bool
 convertTypedToHost(const openvdb::GridBase::ConstPtr& baseGrid, bool isPositionGrid,
 					HostGridChannel& outChannel, VDBChannelKind kind, std::vector<nanovdb::Coord>* outCoords,
-					bool quantized)
+					QuantizeMode mode)
 {
-	typename SrcGridT::ConstPtr typedGrid = openvdb::gridConstPtrCast<SrcGridT>(baseGrid);
-	if (!typedGrid)
+	typename SrcGridT::ConstPtr srcGrid = openvdb::gridConstPtrCast<SrcGridT>(baseGrid);
+	if (!srcGrid)
 		return false;
+	typename SrcGridT::Ptr typedGrid = prunedCopy(*srcGrid);
 
 	nanovdb::GridHandle<nanovdb::HostBuffer> hostHandle =
 		nanovdb::tools::createNanoGrid<SrcGridT, DstBuildT, nanovdb::HostBuffer>(*typedGrid);
@@ -100,7 +130,7 @@ convertTypedToHost(const openvdb::GridBase::ConstPtr& baseGrid, bool isPositionG
 	const uint8_t* data = (const uint8_t*)hostHandle.data();
 	outChannel.buffers.assign(1, std::vector<uint8_t>(data, data + hostHandle.bufferSize()));
 	outChannel.kind = kind;
-	outChannel.quantized = quantized;
+	outChannel.quantizeMode = mode;
 
 	if (isPositionGrid && outCoords)
 	{
@@ -116,16 +146,16 @@ convertTypedToHost(const openvdb::GridBase::ConstPtr& baseGrid, bool isPositionG
 
 // NanoVDB has no quantized build type for vector-valued trees (Vec3u8 exists
 // only as PointDataGrid "blind data", not as a usable tree value type - see
-// NanoVDB.h). To get an 8-bit-quantized native Vector3 grid, split it into 3
+// NanoVDB.h). To get a quantized native Vector3 grid, split it into 3
 // independent scalar FloatGrids sharing the same transform/topology, then
-// Fp8-quantize each exactly like a real scalar grid. Sampled back at
-// execute() time as 3 interleaved scalar reads into one packed float3 -
-// the same "stride=3" mechanism "Combine Vectors" already uses for
-// genuinely-separate _x/_y/_z source grids.
+// quantize each exactly like a real scalar grid (mode must be Fp8 or Fp4 -
+// never called with Full). Sampled back at execute() time as 3 interleaved
+// scalar reads into one packed float3 - the same "stride=3" mechanism
+// "Combine Vectors" already uses for genuinely-separate _x/_y/_z source grids.
 template<typename SrcGridT>
 bool
 convertVec3ToHostQuantized(const openvdb::GridBase::ConstPtr& baseGrid, bool isPositionGrid,
-							HostGridChannel& outChannel, std::vector<nanovdb::Coord>* outCoords)
+							HostGridChannel& outChannel, std::vector<nanovdb::Coord>* outCoords, QuantizeMode mode)
 {
 	typename SrcGridT::ConstPtr typedGrid = openvdb::gridConstPtrCast<SrcGridT>(baseGrid);
 	if (!typedGrid)
@@ -158,50 +188,58 @@ convertVec3ToHostQuantized(const openvdb::GridBase::ConstPtr& baseGrid, bool isP
 	outChannel.buffers.reserve(3);
 	for (int a = 0; a < 3; a++)
 	{
-		nanovdb::GridHandle<nanovdb::HostBuffer> hostHandle =
-			nanovdb::tools::createNanoGrid<openvdb::FloatGrid, nanovdb::Fp8, nanovdb::HostBuffer>(*comp[a]);
+		// Each synthetic component grid gets its own prune pass too - setValue()
+		// during the split above always realizes real leaf voxels, so any
+		// locally-uniform regions (e.g. an all-zero component) need this to be
+		// collapsed, same as convertTypedToHost() does for a real source grid.
+		openvdb::FloatGrid::Ptr pruned = prunedCopy(*comp[a]);
+		nanovdb::GridHandle<nanovdb::HostBuffer> hostHandle = (mode == QuantizeMode::Fp4)
+			? nanovdb::tools::createNanoGrid<openvdb::FloatGrid, nanovdb::Fp4, nanovdb::HostBuffer>(*pruned)
+			: nanovdb::tools::createNanoGrid<openvdb::FloatGrid, nanovdb::Fp8, nanovdb::HostBuffer>(*pruned);
 		const uint8_t* data = (const uint8_t*)hostHandle.data();
 		outChannel.buffers.emplace_back(data, data + hostHandle.bufferSize());
 	}
 	outChannel.kind = VDBChannelKind::Vector3;
-	outChannel.quantized = true;
+	outChannel.quantizeMode = mode;
 	return true;
 }
 
 bool
-convertGridToHost(const openvdb::GridBase::ConstPtr& grid, bool isPositionGrid, bool quantize8bit,
+convertGridToHost(const openvdb::GridBase::ConstPtr& grid, bool isPositionGrid, QuantizeMode mode,
 					HostGridChannel& outChannel, std::vector<nanovdb::Coord>* outCoords)
 {
-	// Int/Bool/Double grids are exempt from quantization even when
-	// quantize8bit is on. Int/Bool: Fp8 is a lossy per-leaf-node compression
-	// tuned for smooth continuous fields (density, velocity, temperature);
-	// label/flag/ID data has no "smooth" structure for it to exploit and
-	// would just come back corrupted. Double: NanoVDB's Fp4/Fp8/Fp16 leaf
-	// quantization is statically asserted to require the source grid's
-	// value type to already be float (CreateNanoGrid.h) - it doesn't accept
-	// double directly, and double-valued grids are rare enough in practice
-	// (sim caches are almost always float) that narrowing through an extra
-	// synthetic float copy isn't worth the complexity right now.
+	// Int/Bool/Double grids are exempt from quantization regardless of mode.
+	// Int/Bool: Fp8/Fp4 are lossy per-leaf-node compression tuned for smooth
+	// continuous fields (density, velocity, temperature); label/flag/ID data
+	// has no "smooth" structure for it to exploit and would just come back
+	// corrupted. Double: NanoVDB's Fp4/Fp8/Fp16 leaf quantization is
+	// statically asserted to require the source grid's value type to already
+	// be float (CreateNanoGrid.h) - it doesn't accept double directly, and
+	// double-valued grids are rare enough in practice (sim caches are almost
+	// always float) that narrowing through an extra synthetic float copy
+	// isn't worth the complexity right now.
 	if (grid->isType<openvdb::FloatGrid>())
-		return quantize8bit
-			? convertTypedToHost<openvdb::FloatGrid, nanovdb::Fp8>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, true)
-			: convertTypedToHost<openvdb::FloatGrid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, false);
+		return (mode == QuantizeMode::Fp4)
+			? convertTypedToHost<openvdb::FloatGrid, nanovdb::Fp4>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, mode)
+			: (mode == QuantizeMode::Fp8)
+				? convertTypedToHost<openvdb::FloatGrid, nanovdb::Fp8>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, mode)
+				: convertTypedToHost<openvdb::FloatGrid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, QuantizeMode::Full);
 	if (grid->isType<openvdb::DoubleGrid>())
-		return convertTypedToHost<openvdb::DoubleGrid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, false);
+		return convertTypedToHost<openvdb::DoubleGrid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, QuantizeMode::Full);
 	if (grid->isType<openvdb::Int32Grid>())
-		return convertTypedToHost<openvdb::Int32Grid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, false);
+		return convertTypedToHost<openvdb::Int32Grid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, QuantizeMode::Full);
 	if (grid->isType<openvdb::Int64Grid>())
-		return convertTypedToHost<openvdb::Int64Grid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, false);
+		return convertTypedToHost<openvdb::Int64Grid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, QuantizeMode::Full);
 	if (grid->isType<openvdb::BoolGrid>())
-		return convertTypedToHost<openvdb::BoolGrid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, false);
+		return convertTypedToHost<openvdb::BoolGrid, float>(grid, isPositionGrid, outChannel, VDBChannelKind::Scalar, outCoords, QuantizeMode::Full);
 	if (grid->isType<openvdb::Vec3fGrid>())
-		return quantize8bit
-			? convertVec3ToHostQuantized<openvdb::Vec3fGrid>(grid, isPositionGrid, outChannel, outCoords)
-			: convertTypedToHost<openvdb::Vec3fGrid, nanovdb::Vec3f>(grid, isPositionGrid, outChannel, VDBChannelKind::Vector3, outCoords, false);
+		return (mode != QuantizeMode::Full)
+			? convertVec3ToHostQuantized<openvdb::Vec3fGrid>(grid, isPositionGrid, outChannel, outCoords, mode)
+			: convertTypedToHost<openvdb::Vec3fGrid, nanovdb::Vec3f>(grid, isPositionGrid, outChannel, VDBChannelKind::Vector3, outCoords, QuantizeMode::Full);
 	if (grid->isType<openvdb::Vec3dGrid>())
-		return quantize8bit
-			? convertVec3ToHostQuantized<openvdb::Vec3dGrid>(grid, isPositionGrid, outChannel, outCoords)
-			: convertTypedToHost<openvdb::Vec3dGrid, nanovdb::Vec3f>(grid, isPositionGrid, outChannel, VDBChannelKind::Vector3, outCoords, false);
+		return (mode != QuantizeMode::Full)
+			? convertVec3ToHostQuantized<openvdb::Vec3dGrid>(grid, isPositionGrid, outChannel, outCoords, mode)
+			: convertTypedToHost<openvdb::Vec3dGrid, nanovdb::Vec3f>(grid, isPositionGrid, outChannel, VDBChannelKind::Vector3, outCoords, QuantizeMode::Full);
 	return false;
 }
 
@@ -570,7 +608,7 @@ detectSequence(const std::string& path)
 // of going all the way to the device, so it can run on the background
 // loader thread as well as synchronously (cold-start / big-scrub fallback).
 HostFrame
-loadHostFrame(const std::string& path, const std::string& positionGridName, const std::string& gridMask, bool quantize8bit)
+loadHostFrame(const std::string& path, const std::string& positionGridName, const std::string& gridMask, QuantizeMode quantizeMode)
 {
 	HostFrame result;
 	std::vector<std::string> maskPatterns = splitGridMask(gridMask);
@@ -636,7 +674,7 @@ loadHostFrame(const std::string& path, const std::string& positionGridName, cons
 		HostGridChannel channel;
 		channel.name = gridName;
 
-		bool converted = convertGridToHost(grid, isPositionGrid, quantize8bit, channel, isPositionGrid ? &coords : nullptr);
+		bool converted = convertGridToHost(grid, isPositionGrid, quantizeMode, channel, isPositionGrid ? &coords : nullptr);
 		if (!converted)
 		{
 			if (!result.warning.empty())
@@ -812,18 +850,20 @@ SampleVDBPOP::setupParameters(OP_ParameterManager* manager, void* reserved)
 		manager->appendString(sp);
 	}
 	{
-		// Float-valued grids convert to NanoVDB's native Fp8 quantized build
-		// type (~4x smaller than fp32 per voxel value); native vector grids
-		// split into 3 independent Fp8 scalar grids, since NanoVDB has no
-		// quantized vector build type. Int/Bool grids are always left at
-		// full precision regardless of this toggle - see convertGridToHost().
-		// Lossy: trades a small amount of per-voxel precision (per-leaf-node
-		// adaptive, not a naive global min/max) for a large VRAM reduction.
-		OP_NumericParameter np("Quantize8bit");
-		np.label = "Load As 8-bit (Reduce VRAM)";
-		np.page = "Sample VDB";
-		np.defaultValues[0] = 0.0;
-		manager->appendToggle(np);
+		// Float-valued grids convert to NanoVDB's native Fp8/Fp4 quantized
+		// build types (~4x/~8x smaller than fp32 per voxel value); native
+		// vector grids split into 3 independent quantized scalar grids,
+		// since NanoVDB has no quantized vector build type. Int/Bool/Double
+		// grids are always left at full precision regardless of this setting
+		// - see convertGridToHost(). Lossy: trades some per-voxel precision
+		// (per-leaf-node adaptive, not a naive global min/max) for VRAM.
+		const char* names[] = { "Full", "Fp8", "Fp4" };
+		const char* labels[] = { "Full Precision", "8-bit (Fp8)", "4-bit (Fp4)" };
+		OP_StringParameter sp("Quantize");
+		sp.label = "Grid Precision";
+		sp.page = "Sample VDB";
+		sp.defaultValue = "Full";
+		manager->appendMenu(sp, 3, names, labels);
 	}
 	{
 		OP_NumericParameter np("Reload");
@@ -1030,7 +1070,10 @@ SampleVDBPOP::reloadIfNeeded(const OP_Inputs* inputs)
 	const char* gridMaskC = inputs->getParString("Gridmask");
 	std::string gridMask = gridMaskC ? gridMaskC : "";
 
-	bool quantize8bit = inputs->getParInt("Quantize8bit") != 0;
+	const char* quantizeC = inputs->getParString("Quantize");
+	std::string quantizeStr = quantizeC ? quantizeC : "Full";
+	QuantizeMode quantizeMode = (quantizeStr == "Fp8") ? QuantizeMode::Fp8
+		: (quantizeStr == "Fp4") ? QuantizeMode::Fp4 : QuantizeMode::Full;
 
 	bool sequenceToggle = inputs->getParInt("Sequence") != 0;
 
@@ -1057,7 +1100,7 @@ SampleVDBPOP::reloadIfNeeded(const OP_Inputs* inputs)
 		|| fileTime != myLoadedFileTime
 		|| posGrid != myLoadedPositionGridName
 		|| gridMask != myLoadedGridMask
-		|| quantize8bit != myLoadedQuantize8Bit
+		|| quantizeMode != myLoadedQuantizeMode
 		|| sequenceToggle != myLoadedSequenceToggle;
 
 	myForceReload = false;
@@ -1095,7 +1138,7 @@ SampleVDBPOP::reloadIfNeeded(const OP_Inputs* inputs)
 	myLoadedFileTime = fileTime;
 	myLoadedPositionGridName = posGrid;
 	myLoadedGridMask = gridMask;
-	myLoadedQuantize8Bit = quantize8bit;
+	myLoadedQuantizeMode = quantizeMode;
 	myLoadedSequenceToggle = sequenceToggle;
 
 	// Taken directly from Max Cache Size, no clamping against free/total
@@ -1171,7 +1214,7 @@ SampleVDBPOP::uploadDeviceFrame(HostFrame&& hostFrame, DeviceFrame& outFrame)
 		VDBGridChannel channel;
 		channel.name = std::move(hg.name);
 		channel.kind = hg.kind;
-		channel.quantized = hg.quantized;
+		channel.quantizeMode = hg.quantizeMode;
 		channel.deviceHandles.reserve(hg.buffers.size());
 		for (auto& buf : hg.buffers)
 		{
@@ -1250,14 +1293,14 @@ SampleVDBPOP::getOrLoadDeviceFrame(int32_t frameNumber)
 			return nullptr;
 
 		auto loadStart = std::chrono::steady_clock::now();
-		HostFrame hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantize8Bit);
+		HostFrame hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantizeMode);
 		if (!hostFrame.ok)
 		{
 			// One immediate retry: very transient issues (e.g. a brief
 			// external file lock) can clear within milliseconds, and it
 			// costs little to give a frame a second chance before the user
 			// sees it come up blank.
-			hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantize8Bit);
+			hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantizeMode);
 		}
 
 		if (!hostFrame.warning.empty())
@@ -1301,12 +1344,12 @@ SampleVDBPOP::getOrLoadDeviceFrame(int32_t frameNumber)
 		std::string path = findSequenceFramePath(frameNumber);
 		if (path.empty())
 			return nullptr;
-		hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantize8Bit);
+		hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantizeMode);
 		if (!hostFrame.ok)
 		{
 			// One immediate retry - see the comment on the equivalent retry
 			// in the Cache-disabled branch above.
-			hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantize8Bit);
+			hostFrame = loadHostFrame(path, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantizeMode);
 		}
 	}
 	// haveHost implies hostFrame.ok: the loader pool never relays a failed
@@ -1423,7 +1466,7 @@ SampleVDBPOP::startLoaderThreads(int32_t threadCount)
 	threadCount = std::max(1, threadCount);
 	myLoaderThreads.reserve(threadCount);
 	for (int32_t i = 0; i < threadCount; i++)
-		myLoaderThreads.emplace_back(&SampleVDBPOP::loaderThreadMain, this, mySequenceFrames, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantize8Bit);
+		myLoaderThreads.emplace_back(&SampleVDBPOP::loaderThreadMain, this, mySequenceFrames, myLoadedPositionGridName, myLoadedGridMask, myLoadedQuantizeMode);
 }
 
 void
@@ -1443,7 +1486,7 @@ SampleVDBPOP::stopLoaderThreads()
 }
 
 void
-SampleVDBPOP::loaderThreadMain(std::vector<std::pair<int32_t, std::string>> sequenceFrames, std::string positionGridName, std::string gridMask, bool quantize8bit)
+SampleVDBPOP::loaderThreadMain(std::vector<std::pair<int32_t, std::string>> sequenceFrames, std::string positionGridName, std::string gridMask, QuantizeMode quantizeMode)
 {
 	// How far ahead of the current target to look for prefetch work. Wide
 	// enough that a pool of threads all working the same window in parallel
@@ -1507,7 +1550,7 @@ SampleVDBPOP::loaderThreadMain(std::vector<std::pair<int32_t, std::string>> sequ
 			continue;
 		}
 
-		HostFrame hf = loadHostFrame(pathToLoad, positionGridName, gridMask, quantize8bit);
+		HostFrame hf = loadHostFrame(pathToLoad, positionGridName, gridMask, quantizeMode);
 
 		{
 			std::lock_guard<std::mutex> lock(myCacheMutex);
@@ -1764,14 +1807,20 @@ SampleVDBPOP::execute(POP_Output* output, const OP_Inputs* inputs, void* reserve
 		if (!item.combined && item.kind == VDBChannelKind::Vector3)
 		{
 			VDBGridChannel& src = frame->grids[item.sourceIndices[0]];
-			if (src.quantized)
+			if (src.quantizeMode != QuantizeMode::Full)
 			{
-				// Split into 3 independent Fp8 scalar grids at load time
-				// (see convertVec3ToHostQuantized()) - reassemble the same
-				// way "Combine Vectors" interleaves separate scalar sources.
+				// Split into 3 independent quantized scalar grids at load
+				// time (see convertVec3ToHostQuantized()) - reassemble the
+				// same way "Combine Vectors" interleaves separate scalars.
 				for (uint32_t c = 0; c < 3; c++)
-					launchSampleScalarGridFp8(getDeviceGridFp8(src.deviceHandles[c].get()), frame->deviceCoords.get(), numPoints,
-												dst, 3, c, myStream);
+				{
+					if (src.quantizeMode == QuantizeMode::Fp4)
+						launchSampleScalarGridFp4(getDeviceGridFp4(src.deviceHandles[c].get()), frame->deviceCoords.get(), numPoints,
+													dst, 3, c, myStream);
+					else
+						launchSampleScalarGridFp8(getDeviceGridFp8(src.deviceHandles[c].get()), frame->deviceCoords.get(), numPoints,
+													dst, 3, c, myStream);
+				}
 			}
 			else
 			{
@@ -1787,7 +1836,10 @@ SampleVDBPOP::execute(POP_Output* output, const OP_Inputs* inputs, void* reserve
 			for (size_t c = 0; c < item.sourceIndices.size(); c++)
 			{
 				VDBGridChannel& src = frame->grids[item.sourceIndices[c]];
-				if (src.quantized)
+				if (src.quantizeMode == QuantizeMode::Fp4)
+					launchSampleScalarGridFp4(getDeviceGridFp4(src.deviceHandles[0].get()), frame->deviceCoords.get(), numPoints,
+												dst, numComponents, (uint32_t)c, myStream);
+				else if (src.quantizeMode == QuantizeMode::Fp8)
 					launchSampleScalarGridFp8(getDeviceGridFp8(src.deviceHandles[0].get()), frame->deviceCoords.get(), numPoints,
 												dst, numComponents, (uint32_t)c, myStream);
 				else
@@ -2058,8 +2110,9 @@ SampleVDBPOP::getInfoCHOPChan(int32_t index, OP_InfoCHOPChan* chan, void* reserv
 			chan->value = myAxisZ.z;
 			break;
 		case 36:
-			chan->name->setString("quantize8bitEnabled");
-			chan->value = myLoadedQuantize8Bit ? 1.0f : 0.0f;
+			// 0 = Full, 1 = Fp8, 2 = Fp4 - matches the "Quantize" menu order.
+			chan->name->setString("quantizeMode");
+			chan->value = (float)static_cast<int>(myLoadedQuantizeMode);
 			break;
 	}
 }

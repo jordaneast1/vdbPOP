@@ -134,6 +134,11 @@ set_target_properties(SampleVDBPOP PROPERTIES
 
 if(MSVC)
     target_compile_definitions(SampleVDBPOP PRIVATE WIN32 WIN64 _CONSOLE)
+    # SampleVDBPOP.cpp instantiates convertTypedToHost/convertVec3ToHostQuantized
+    # across many OpenVDB source types x NanoVDB destination build types (float/
+    # Fp8/Fp4), which pushed the object file's section count past MSVC's default
+    # COFF limit (C1128).
+    target_compile_options(SampleVDBPOP PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)
 endif()
 
 if(WIN32)
